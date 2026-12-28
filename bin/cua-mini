@@ -1,0 +1,5 @@
+#!/bin/sh
+# POC wrapper: cua-driver on a remote Mac over SSH stdio (for the Hermes cua-ssh provider).
+# Adjust the ssh host alias ("mini") and the remote cua-driver path, then:
+#   chmod +x ~/bin/cua-mini
+exec ssh -T -o BatchMode=yes -o ConnectTimeout=10 mini /Users/angel/.cua-driver/packages/current/cua-driver "$@"
