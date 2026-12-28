@@ -321,11 +321,12 @@ class SshCuaBackend(ComputerUseBackend):
             "tree_format": "elements",
             "max_elements": _MAX_ELEMENTS,
         })
-        # The driver echoes the target it actually read; never install a target it did not confirm.
-        if "pid" in data and _int(data.get("pid")) != want_pid:
-            raise _DriverError(f"get_window_state returned pid {data.get('pid')} for requested pid {want_pid}")
-        if "window_id" in data and _int(data.get("window_id")) != want_window:
-            raise _DriverError(f"get_window_state returned window_id {data.get('window_id')} for requested {want_window}")
+        # The driver must echo the target it actually read; never install a target it did not confirm.
+        if "pid" not in data or "window_id" not in data:
+            raise _DriverError("get_window_state did not confirm the captured target (pid/window_id missing)")
+        if _int(data.get("pid")) != want_pid or _int(data.get("window_id")) != want_window:
+            raise _DriverError(f"get_window_state returned pid={data.get('pid')} window_id={data.get('window_id')} "
+                               f"for requested pid={want_pid} window_id={want_window}")
         width, height = _int(data.get("screenshot_width")), _int(data.get("screenshot_height"))
         self._window_size = (width, height)
         self._set_target(target)
@@ -354,17 +355,25 @@ class SshCuaBackend(ComputerUseBackend):
         if callable(fence):
             fence()
 
-    def _read_elements(self, pid: int, window_id: int) -> dict[int, dict[str, Any]]:
-        """Fresh element read of the same window (tree only), used to revalidate element addressing."""
+    def _read_elements(self, pid: int, window_id: int, *, need_pixels: bool = False) -> dict[int, dict[str, Any]]:
+        """Fresh element read of the same window, used to revalidate element addressing.
+
+        ``need_pixels`` requests the screenshot-bearing read (tree-only reads carry no ``screenshot_frame``),
+        which element drags need to place fresh coordinates."""
         data = self._call_capture("get_window_state", {
             "pid": pid, "window_id": window_id,
-            "include_screenshot": False, "include_accessibility_tree": True,
+            "include_screenshot": bool(need_pixels), "include_accessibility_tree": True,
             "tree_format": "elements", "max_elements": _MAX_ELEMENTS,
         })
-        if "pid" in data and _int(data.get("pid")) != pid:
-            raise _DriverError(f"revalidation read returned pid {data.get('pid')} for requested pid {pid}")
-        if "window_id" in data and _int(data.get("window_id")) != window_id:
-            raise _DriverError(f"revalidation read returned window_id {data.get('window_id')} for requested {window_id}")
+        if "pid" not in data or "window_id" not in data:
+            raise _DriverError("revalidation read did not confirm the target (pid/window_id missing)")
+        if _int(data.get("pid")) != pid or _int(data.get("window_id")) != window_id:
+            raise _DriverError(f"revalidation read returned pid={data.get('pid')} window_id={data.get('window_id')} "
+                               f"for requested pid={pid} window_id={window_id}")
+        if need_pixels:
+            width, height = _int(data.get("screenshot_width")), _int(data.get("screenshot_height"))
+            if width > 0 and height > 0:
+                self._window_size = (width, height)
         fresh: dict[int, dict[str, Any]] = {}
         for row in data.get("elements") or []:
             mapped = _element_row(row, self._window_size[0], self._window_size[1])
@@ -373,28 +382,34 @@ class SshCuaBackend(ComputerUseBackend):
                 fresh[element.index] = record
         return fresh
 
-    def _revalidate(self, action: str, indices: list[int]) -> Optional[ActionResult]:
+    def _revalidate(self, action: str, indices: list[int], *, need_pixels: bool = False) -> Optional[ActionResult]:
         """Re-read the captured window and refuse an element whose role/label/bounds changed (foreground
-        element input and pixel-translated element drags, where the driver has no token to check)."""
+        element input and pixel-translated element drags, where the driver has no token to check).
+        A failed verification invalidates the whole capture: nothing from it may reach the driver again."""
+        def fail(message: str, code: str) -> ActionResult:
+            self._clear_target()
+            return _refusal(action, message, code)
+
         if not self._last_target:
             return _refusal(action, "No active target: capture a window first.", "no_target")
         pid, window_id = self._last_target["pid"], self._last_target.get("window_id")
         if not window_id:
-            return _refusal(action, "No active window_id for element verification.", "no_target")
+            return fail("No active window_id for element verification.", "no_target")
         try:
-            fresh = self._read_elements(pid, window_id)
+            fresh = self._read_elements(pid, window_id, need_pixels=need_pixels)
         except _DriverError as exc:
-            return _refusal(action, str(exc), "verify_failed")
+            return fail(str(exc), "verify_failed")
         for index in indices:
             old = self._elements.get(index)
             new = fresh.get(index)
             if old is None:
-                return _refusal(action, f"element {index} is not from the latest capture; capture again", "stale_element")
+                return fail(f"element {index} is not from the latest capture; capture again", "stale_element")
             if new is None:
-                return _refusal(action, f"element {index} is gone from the window; capture again", "element_changed")
+                return fail(f"element {index} is gone from the window; capture again", "element_changed")
             if (new["role"], new["label"], new["bounds"]) != (old["role"], old["label"], old["bounds"]):
-                self._elements.pop(index, None)
-                return _refusal(action, f"element {index} moved or changed since the capture; capture again", "element_changed")
+                return fail(f"element {index} moved or changed since the capture; capture again", "element_changed")
+            if not need_pixels and new.get("center") is None:
+                new["center"] = old.get("center")  # same bounds: the earlier pixel point is still valid
             self._elements[index] = new
         return None
 
@@ -496,7 +511,7 @@ class SshCuaBackend(ComputerUseBackend):
             src, dst = int(from_element), int(to_element)
 
             def prepare() -> Optional[ActionResult]:  # pixels come from a fresh read, not a stale capture
-                err = self._revalidate("drag", [src, dst])
+                err = self._revalidate("drag", [src, dst], need_pixels=True)
                 if err is not None:
                     return err
                 for element, prefix in ((src, "from"), (dst, "to")):

@@ -25,6 +25,7 @@ WINDOWS = [
 ]
 
 CAPTURE = {
+    "pid": 10, "window_id": 1,
     "screenshot_width": 200, "screenshot_height": 100, "screenshot_mime_type": "image/png",
     "window_title": "A", "elements": [
         {"element_index": 0, "role": "AXWindow", "label": "A", "element_token": "s1:0",
@@ -325,3 +326,53 @@ def test_element_drag_revalidates_and_uses_fresh_pixels(backend):
     assert res.ok
     sent = [t for t in backend.calls if t[0] == "drag"][-1][1]
     assert sent["from_x"] == 110 and sent["from_y"] == 60       # centre of the FRESH screenshot_frame
+
+
+# -- identity / invalidation (third review) -------------------------------------------------
+
+def test_capture_requires_echoed_identity(backend):
+    backend.drv.call = lambda tool, payload=None, timeout=0: {"windows": WINDOWS} if tool == "list_windows" else {
+        "screenshot_width": 0, "screenshot_height": 0, "elements": []}
+    with pytest.raises(mod._DriverError):
+        backend.capture(mode="ax", pid=10, window_id=1)
+    assert backend._last_target is None
+    backend.drv.call = lambda tool, payload=None, timeout=0: {"windows": WINDOWS} if tool == "list_windows" else {
+        **CAPTURE, "window_id": 2}
+    with pytest.raises(mod._DriverError):
+        backend.capture(mode="ax", pid=10, window_id=1)
+    assert backend._last_target is None
+
+
+def test_failed_revalidation_invalidates_capture_until_recapture(backend):
+    backend.capture(mode="ax", app="Alpha")
+
+    def gone(tool, payload=None, timeout=0):
+        if tool == "list_windows":
+            return {"windows": WINDOWS}
+        if tool == "get_window_state":
+            return {**CAPTURE, "elements": [CAPTURE["elements"][0]]}   # element 1 disappeared
+        backend.calls.append((tool, dict(payload or {})))
+        return {"ok": True, "summary": f"{tool} sent"}
+
+    backend.drv.call = gone
+    res = backend.click(element=1, delivery_mode="foreground")
+    assert not res.ok and res.code == "element_changed"
+    assert backend._elements == {} and backend._last_target is None
+    assert backend.click(element=1).code == "no_target"            # nothing reaches the driver
+    assert not any(t in ("click", "double_click") for t, _ in backend.calls)
+
+
+def test_failed_revalidation_on_read_error_also_invalidates(backend):
+    backend.capture(mode="ax", app="Alpha")
+
+    def flaky(tool, payload=None, timeout=0):
+        if tool == "list_windows":
+            return {"windows": WINDOWS}
+        if tool == "get_window_state":
+            return {"ok": False, "error": "driver busy"}
+        return {"ok": True}
+
+    backend.drv.call = flaky
+    res = backend.click(element=1, delivery_mode="foreground")
+    assert not res.ok and res.code == "verify_failed"
+    assert backend._last_target is None and backend._elements == {}

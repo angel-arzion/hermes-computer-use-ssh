@@ -81,7 +81,8 @@ notebook to providers, this package can opt in.
   input and element drags re-read the window and refuse an element whose role, label or bounds moved.
   Coordinate actions use window-local screenshot pixels (cua-driver's own `screenshot_frame` coordinates).
 - `drag` with elements needs elements whose captured frame has a usable screenshot frame; if cua-driver
-  does not report one, use `from_coordinate` / `to_coordinate`.
+  does not report one, use `from_coordinate` / `to_coordinate`. A failed element revalidation drops the
+  capture (target and indices): capture again before any further input.
 - `mode='vision'` is best-effort per cua-driver's get_window_state contract (image + metadata).
 - The remote machine has to be awake and unlocked; lock screens show as empty trees.
 
