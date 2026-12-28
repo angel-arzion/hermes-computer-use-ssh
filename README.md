@@ -76,8 +76,10 @@ notebook to providers, this package can opt in.
 
 - Every action/capture spawns one `ssh` child process; no daemon or long-running connection is kept.
   Each call adds one SSH round trip (~0.2–0.5 s on a LAN) on top of the driver call.
-- Element indices are per-capture: capture again after the screen changes. Coordinate actions use
-  window-local screenshot pixels (cua-driver's own `screenshot_frame` coordinates).
+- Element indices belong to the latest capture: use the exact indices the capture returned (cua-driver's
+  canonical indices; currently 0-based). Capture again after the screen changes; foreground element
+  input and element drags re-read the window and refuse an element whose role, label or bounds moved.
+  Coordinate actions use window-local screenshot pixels (cua-driver's own `screenshot_frame` coordinates).
 - `drag` with elements needs elements whose captured frame has a usable screenshot frame; if cua-driver
   does not report one, use `from_coordinate` / `to_coordinate`.
 - `mode='vision'` is best-effort per cua-driver's get_window_state contract (image + metadata).
@@ -89,11 +91,14 @@ notebook to providers, this package can opt in.
 - Shell: executes `<driver_path> call <tool> <json>` on the remote host for each call, via `ssh`; `start()`
   and `doctor()` run `<driver_path> manifest` there. `ssh_options` is trusted administrator configuration
   (same trust as `~/.ssh/config`), never model input.
-- Data direction: screenshots and accessibility trees travel from the remote host to the Hermes host and
-  land in Hermes' normal image cache; mouse/keyboard input (including any text you type) travels from the
-  gateway to the remote desktop, exactly as the built-in driver would drive a local screen.
+- Data direction: screenshots and accessibility trees travel from the remote host to the Hermes host.
+  Screenshots land in Hermes' normal image cache; accessibility rows are handed to the model as tool
+  output and stay in the conversation like any other tool result. Mouse/keyboard input (including any
+  text you type) travels from the gateway to the remote desktop, exactly as the built-in driver would
+  drive a local screen.
 - Process arguments: the JSON payload (including typed text) is part of the remote `ssh` command line,
-  so it is visible in the gateway's process list for the duration of the call. No credentials ride there.
+  so it is visible in the gateway's process list for the duration of the call. Typed text can itself
+  contain secrets — do not type credentials you would not put in a command line.
 - Credentials: none stored; SSH keys/certs are used only by the system `ssh` client.
 - State: nothing written locally besides Hermes' own capture/image cache.
 

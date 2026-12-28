@@ -26,7 +26,7 @@ import shlex
 import shutil
 import subprocess
 import uuid
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from hermes_sdk import Plugin
 from hermes_sdk.providers import (
@@ -120,7 +120,7 @@ def _frame_center(attrs: dict[str, Any], width: int, height: int) -> Optional[tu
         fx, fy, fw, fh = (float(frame[k]) for k in ("x", "y", "w", "h"))
     except (KeyError, TypeError, ValueError):
         return None
-    if not (math.isfinite(fx) and math.isfinite(fy) and fw > 0 and fh > 0):
+    if not all(math.isfinite(v) for v in (fx, fy, fw, fh)) or fw <= 0 or fh <= 0:
         return None
     cx, cy = math.floor(fx + fw / 2), math.floor(fy + fh / 2)
     if not (0 <= cx < width and 0 <= cy < height):
@@ -132,16 +132,22 @@ def _refusal(action: str, message: str, code: str, delivery_mode: Optional[str] 
     return ActionResult(ok=False, action=action, message=message, code=code, delivery_mode=delivery_mode)
 
 
-def _action_result(action: str, data: dict[str, Any], requested_mode: Optional[str] = None) -> ActionResult:
+def _structured_refusal(data: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """(code, message) when the driver answered with a structured refusal/error, else None."""
     refusal = data.get("refusal")
     if isinstance(refusal, dict) and refusal:
-        return ActionResult(ok=False, action=action, code=str(refusal.get("code") or "refused"),
-                             message=str(refusal.get("message") or data.get("summary") or "refused"),
-                             delivery_mode=requested_mode)
+        return str(refusal.get("code") or "refused"), str(refusal.get("message") or data.get("summary") or "refused")
     if data.get("error") or data.get("ok") is False or data.get("status") == "refused":
-        return ActionResult(ok=False, action=action, code=str(data.get("code") or "refused"),
-                             message=str(data.get("error") or data.get("message") or data.get("summary") or "refused")[:400],
-                             delivery_mode=requested_mode)
+        message = data.get("error") or data.get("message") or data.get("summary") or "refused"
+        return str(data.get("code") or "refused"), str(message)[:400]
+    return None
+
+
+def _action_result(action: str, data: dict[str, Any], requested_mode: Optional[str] = None) -> ActionResult:
+    refusal = _structured_refusal(data)
+    if refusal is not None:
+        code, message = refusal
+        return ActionResult(ok=False, action=action, code=code, message=message, delivery_mode=requested_mode)
     delivery = data.get("delivery") if isinstance(data.get("delivery"), dict) else {}
     return ActionResult(
         ok=True,
@@ -155,6 +161,37 @@ def _action_result(action: str, data: dict[str, Any], requested_mode: Optional[s
         delivery_mode=requested_mode or (delivery.get("mode") if isinstance(delivery.get("mode"), str) else None),
         meta={k: data[k] for k in ("next_call", "hint") if k in data},
     )
+
+
+def _element_row(row: dict[str, Any], width: int, height: int) -> Optional[tuple[UIElement, dict[str, Any]]]:
+    """Map one structured driver element row to a UIElement plus its addressing record."""
+    if not isinstance(row, dict) or not isinstance(row.get("element_index"), int):
+        return None
+    index = row["element_index"]
+    frame = row.get("frame") if isinstance(row.get("frame"), dict) else {}
+    shot = row.get("screenshot_frame") if isinstance(row.get("screenshot_frame"), dict) else None
+    label = row.get("label") if isinstance(row.get("label"), str) else (row.get("value") or "")
+    token = row.get("element_token") if isinstance(row.get("element_token"), str) and row.get("element_token") else None
+    attrs: dict[str, Any] = {"element_token": token}
+    if shot is not None:
+        attrs["screenshot_frame"] = shot
+    if row.get("enabled") is False:
+        attrs["enabled"] = False
+    for key in ("parent_index", "depth"):
+        if type(row.get(key)) is int and row[key] >= 0:
+            attrs[key] = row[key]
+    bounds = (_int(frame.get("x")), _int(frame.get("y")), _int(frame.get("w")), _int(frame.get("h")))
+    element = UIElement(
+        index=index,
+        role=str(row.get("role") or ""),
+        label=str(label)[:240],
+        bounds=bounds,
+        attributes=attrs,
+        element_token=token,
+    )
+    record = {"token": token, "center": _frame_center(attrs, width, height),
+              "role": element.role, "label": element.label, "bounds": bounds}
+    return element, record
 
 
 class SshCuaBackend(ComputerUseBackend):
@@ -194,10 +231,16 @@ class SshCuaBackend(ComputerUseBackend):
     def _set_target(self, row: dict[str, Any]) -> None:
         self._last_target = {"pid": _int(row.get("pid")), "window_id": _int(row.get("window_id"))}
         self._last_app = str(row.get("app_name") or row.get("app") or "")
+        self._elements = {}  # element indices/points describe the previous capture, never the new target
 
     def _windows(self) -> list[dict[str, Any]]:
         data = self.drv.call("list_windows", {})
-        rows = data.get("windows") if isinstance(data.get("windows"), list) else []
+        refusal = _structured_refusal(data)
+        if refusal is not None:
+            raise _DriverError(f"list_windows refused: {refusal[1]}")
+        rows = data.get("windows")
+        if not isinstance(rows, list):
+            raise _DriverError("list_windows returned no windows array")
         return [r for r in rows if isinstance(r, dict) and r.get("pid") and r.get("window_id")]
 
     def _pick_window(self, rows: list[dict[str, Any]], app: Optional[str], pid: Optional[int],
@@ -228,37 +271,37 @@ class SshCuaBackend(ComputerUseBackend):
         visible = [r for r in rows if r.get("is_on_screen")]
         return visible[0] if visible else (rows[0] if rows else None)
 
-    def _element_token(self, action: str, index: Optional[int]) -> tuple[Optional[str], Optional[ActionResult]]:
+    def _element_record(self, action: str, index: Optional[int]) -> tuple[Optional[dict[str, Any]], Optional[ActionResult]]:
         if index is None:
             return None, None
         entry = self._elements.get(int(index))
         if entry is None:
             return None, _refusal(action, f"element {index} is not from the latest capture; capture again", "stale_element")
-        if not entry.get("token"):
+        return entry, None
+
+    def _element_token(self, action: str, index: Optional[int]) -> tuple[Optional[str], Optional[ActionResult]]:
+        entry, err = self._element_record(action, index)
+        if err:
+            return None, err
+        if entry is None or not entry.get("token"):
             return None, _refusal(action, f"element {index} has no driver token; capture again", "no_element_token")
         return entry["token"], None
 
-    def _point(self, action: str, element: Optional[int], xy: Optional[tuple[int, int]]) -> tuple[Optional[tuple[int, int]], Optional[ActionResult]]:
-        if element is not None:
-            entry = self._elements.get(int(element))
-            if entry is None:
-                return None, _refusal(action, f"element {element} is not from the latest capture; capture again", "stale_element")
-            center = entry.get("center")
-            if center is None:
-                return None, _refusal(action, f"element {element} has no usable screenshot frame; capture again", "no_pixels")
-            return center, None
-        if xy is not None:
-            return (int(xy[0]), int(xy[1])), None
-        return None, _refusal(action, f"{action} needs an element or point", "missing_target")
-
     # -- capture ---------------------------------------------------------------------------
+
+    def _call_capture(self, tool: str, payload: dict[str, Any]) -> dict[str, Any]:
+        data = self.drv.call(tool, payload, timeout=_CAPTURE_TIMEOUT)
+        refusal = _structured_refusal(data)
+        if refusal is not None:
+            raise _DriverError(f"{tool} refused: {refusal[1]}")
+        return data
 
     def capture(self, mode: str = "som", app: Optional[str] = None, pid: Optional[int] = None,
                 window_id: Optional[int] = None) -> CaptureResult:
         self._clear_target()
         self.capture_listing = []
         if app and app.strip().lower() in ("screen", "desktop"):
-            data = self.drv.call("get_desktop_state", {}, timeout=_CAPTURE_TIMEOUT)
+            data = self._call_capture("get_desktop_state", {})
             return CaptureResult(mode=mode, width=_int(data.get("screenshot_width")),
                                  height=_int(data.get("screenshot_height")),
                                  png_b64=data.get("screenshot_png_b64") if mode != "ax" else None,
@@ -269,48 +312,33 @@ class SshCuaBackend(ComputerUseBackend):
         target = self._pick_window(rows, app, pid, window_id)
         if target is None:
             raise _DriverError(f"no window matches {app!r} (app/pid/window_id selectors must match; list_windows found none)")
-        params: dict[str, Any] = {
-            "pid": _int(target.get("pid")),
-            "window_id": _int(target.get("window_id")),
+        want_pid, want_window = _int(target.get("pid")), _int(target.get("window_id"))
+        data = self._call_capture("get_window_state", {
+            "pid": want_pid,
+            "window_id": want_window,
             "include_screenshot": mode != "ax",
             "include_accessibility_tree": mode != "vision",
             "tree_format": "elements",
             "max_elements": _MAX_ELEMENTS,
-        }
-        data = self.drv.call("get_window_state", params, timeout=_CAPTURE_TIMEOUT)
+        })
+        # The driver echoes the target it actually read; never install a target it did not confirm.
+        if "pid" in data and _int(data.get("pid")) != want_pid:
+            raise _DriverError(f"get_window_state returned pid {data.get('pid')} for requested pid {want_pid}")
+        if "window_id" in data and _int(data.get("window_id")) != want_window:
+            raise _DriverError(f"get_window_state returned window_id {data.get('window_id')} for requested {want_window}")
         width, height = _int(data.get("screenshot_width")), _int(data.get("screenshot_height"))
         self._window_size = (width, height)
         self._set_target(target)
         elements: list[UIElement] = []
         for row in data.get("elements") or []:
-            if not isinstance(row, dict) or not isinstance(row.get("element_index"), int):
+            mapped = _element_row(row, width, height)
+            if mapped is None:
                 continue
-            index = row["element_index"]
-            frame = row.get("frame") if isinstance(row.get("frame"), dict) else {}
-            shot = row.get("screenshot_frame") if isinstance(row.get("screenshot_frame"), dict) else None
-            label = row.get("label") if isinstance(row.get("label"), str) else (row.get("value") or "")
-            token = row.get("element_token") if isinstance(row.get("element_token"), str) and row.get("element_token") else None
-            attrs: dict[str, Any] = {"element_token": token}
-            if shot is not None:
-                attrs["screenshot_frame"] = shot
-            if row.get("enabled") is False:
-                attrs["enabled"] = False
-            for key in ("parent_index", "depth"):
-                if type(row.get(key)) is int and row[key] >= 0:
-                    attrs[key] = row[key]
-            element = UIElement(
-                index=index,
-                role=str(row.get("role") or ""),
-                label=str(label)[:240],
-                bounds=(_int(frame.get("x")), _int(frame.get("y")), _int(frame.get("w")), _int(frame.get("h"))),
-                app=str(target.get("app_name") or ""),
-                pid=_int(target.get("pid")),
-                window_id=_int(target.get("window_id")),
-                attributes=attrs,
-                element_token=token,
-            )
+            element, record = mapped
+            element.app = str(target.get("app_name") or "")
+            element.pid, element.window_id = want_pid, want_window
             elements.append(element)
-            self._elements[index] = {"token": token, "center": _frame_center(attrs, width, height)}
+            self._elements[element.index] = record
         return CaptureResult(
             mode=mode, width=width, height=height,
             png_b64=data.get("screenshot_png_b64") if mode != "ax" else None,
@@ -326,9 +354,54 @@ class SshCuaBackend(ComputerUseBackend):
         if callable(fence):
             fence()
 
+    def _read_elements(self, pid: int, window_id: int) -> dict[int, dict[str, Any]]:
+        """Fresh element read of the same window (tree only), used to revalidate element addressing."""
+        data = self._call_capture("get_window_state", {
+            "pid": pid, "window_id": window_id,
+            "include_screenshot": False, "include_accessibility_tree": True,
+            "tree_format": "elements", "max_elements": _MAX_ELEMENTS,
+        })
+        if "pid" in data and _int(data.get("pid")) != pid:
+            raise _DriverError(f"revalidation read returned pid {data.get('pid')} for requested pid {pid}")
+        if "window_id" in data and _int(data.get("window_id")) != window_id:
+            raise _DriverError(f"revalidation read returned window_id {data.get('window_id')} for requested {window_id}")
+        fresh: dict[int, dict[str, Any]] = {}
+        for row in data.get("elements") or []:
+            mapped = _element_row(row, self._window_size[0], self._window_size[1])
+            if mapped is not None:
+                element, record = mapped
+                fresh[element.index] = record
+        return fresh
+
+    def _revalidate(self, action: str, indices: list[int]) -> Optional[ActionResult]:
+        """Re-read the captured window and refuse an element whose role/label/bounds changed (foreground
+        element input and pixel-translated element drags, where the driver has no token to check)."""
+        if not self._last_target:
+            return _refusal(action, "No active target: capture a window first.", "no_target")
+        pid, window_id = self._last_target["pid"], self._last_target.get("window_id")
+        if not window_id:
+            return _refusal(action, "No active window_id for element verification.", "no_target")
+        try:
+            fresh = self._read_elements(pid, window_id)
+        except _DriverError as exc:
+            return _refusal(action, str(exc), "verify_failed")
+        for index in indices:
+            old = self._elements.get(index)
+            new = fresh.get(index)
+            if old is None:
+                return _refusal(action, f"element {index} is not from the latest capture; capture again", "stale_element")
+            if new is None:
+                return _refusal(action, f"element {index} is gone from the window; capture again", "element_changed")
+            if (new["role"], new["label"], new["bounds"]) != (old["role"], old["label"], old["bounds"]):
+                self._elements.pop(index, None)
+                return _refusal(action, f"element {index} moved or changed since the capture; capture again", "element_changed")
+            self._elements[index] = new
+        return None
+
     def _run_input(self, tool: str, action: str, args: dict[str, Any],
-                   delivery_mode: Optional[str], bring_to_front: bool) -> ActionResult:
-        """Shared delivery path: validate mode, focus when separately approved, fence, invoke."""
+                   delivery_mode: Optional[str], bring_to_front: bool,
+                   prepare: Optional[Callable[[], Optional[ActionResult]]] = None) -> ActionResult:
+        """Shared delivery path: validate mode, focus when separately approved, revalidate, fence, invoke."""
         if delivery_mode not in (None, "background", "foreground"):
             return _refusal(action, f"unknown delivery_mode {delivery_mode!r}", "bad_delivery_mode")
         if bring_to_front:
@@ -349,16 +422,20 @@ class SshCuaBackend(ComputerUseBackend):
             if not focus.ok:
                 return _refusal(action, focus.message or "bring_to_front was refused", focus.code or "bring_to_front_refused",
                                 delivery_mode=delivery_mode)
+        if prepare is not None:
+            fence()
+            err = prepare()
+            if err is not None:
+                return err
         fence()
         return _action_result(action, self.drv.call(tool, args), requested_mode=delivery_mode)
 
-    def _target_base(self, action: str, *, need_window: bool = True) -> tuple[Optional[ActionResult], dict[str, Any]]:
+    def _target_base(self, action: str) -> tuple[Optional[ActionResult], dict[str, Any]]:
         if self._last_target is None or self._last_target.get("pid") is None:
             return _refusal(action, "No active target: capture a window first.", "no_target"), {}
-        args: dict[str, Any] = {"pid": self._last_target["pid"]}
-        if need_window and self._last_target.get("window_id"):
-            args["window_id"] = self._last_target["window_id"]
-        return None, args
+        if not self._last_target.get("window_id"):
+            return _refusal(action, "No active window_id: capture the window again.", "no_target"), {}
+        return None, {"pid": self._last_target["pid"], "window_id": self._last_target["window_id"]}
 
     def click(self, *, element: Optional[int] = None, x: Optional[int] = None, y: Optional[int] = None,
               button: str = "left", click_count: int = 1, modifiers: Optional[list[str]] = None,
@@ -366,14 +443,18 @@ class SshCuaBackend(ComputerUseBackend):
         refusal, args = self._target_base("click")
         if refusal:
             return refusal
-        tool = "double_click" if click_count == 2 else "click"
         if click_count not in (1, 2):
             return _refusal("click", f"unsupported click_count {click_count}; use 1 or 2", "unsupported_action")
+        tool = "double_click" if click_count == 2 else "click"
+        prepare = None
         if element is not None:
             token, err = self._element_token("click", element)
             if err:
                 return err
             args["element_token"] = token
+            if delivery_mode == "foreground":
+                index = int(element)
+                prepare = lambda: self._refresh_after_verify("click", args, index)  # noqa: E731
         elif x is not None and y is not None:
             args["x"], args["y"] = int(x), int(y)
         else:
@@ -382,7 +463,17 @@ class SshCuaBackend(ComputerUseBackend):
             args["button"] = button
         if modifiers:
             args["modifier"] = list(modifiers)
-        return self._run_input(tool, "click", args, delivery_mode, bring_to_front)
+        return self._run_input(tool, "click", args, delivery_mode, bring_to_front, prepare)
+
+    def _refresh_after_verify(self, action: str, args: dict[str, Any], index: int) -> Optional[ActionResult]:
+        err = self._revalidate(action, [index])
+        if err is not None:
+            return err
+        entry = self._elements.get(index)
+        if not entry or not entry.get("token"):
+            return _refusal(action, f"element {index} has no driver token after revalidation", "no_element_token")
+        args["element_token"] = entry["token"]
+        return None
 
     def drag(self, *, from_element: Optional[int] = None, to_element: Optional[int] = None,
              from_xy: Optional[tuple[int, int]] = None, to_xy: Optional[tuple[int, int]] = None,
@@ -391,23 +482,36 @@ class SshCuaBackend(ComputerUseBackend):
         refusal, args = self._target_base("drag")
         if refusal:
             return refusal
+        prepare: Optional[Callable[[], Optional[ActionResult]]] = None
         if from_xy is not None and to_xy is not None:
-            src, dst = (int(from_xy[0]), int(from_xy[1])), (int(to_xy[0]), int(to_xy[1]))
+            args.update({"from_x": int(from_xy[0]), "from_y": int(from_xy[1]),
+                         "to_x": int(to_xy[0]), "to_y": int(to_xy[1])})
         elif from_element is not None and to_element is not None:
-            src, err = self._point("drag", from_element, None)
-            if err:
-                return err
-            dst, err = self._point("drag", to_element, None)
-            if err:
-                return err
+            for index in (from_element, to_element):
+                entry, err = self._element_record("drag", index)
+                if err:
+                    return err
+                if entry is None or entry.get("center") is None:
+                    return _refusal("drag", f"element {index} has no usable screenshot frame; capture again", "no_pixels")
+            src, dst = int(from_element), int(to_element)
+
+            def prepare() -> Optional[ActionResult]:  # pixels come from a fresh read, not a stale capture
+                err = self._revalidate("drag", [src, dst])
+                if err is not None:
+                    return err
+                for element, prefix in ((src, "from"), (dst, "to")):
+                    center = self._elements[element].get("center")
+                    if center is None:
+                        return _refusal("drag", f"element {element} has no usable screenshot frame", "no_pixels")
+                    args[f"{prefix}_x"], args[f"{prefix}_y"] = center
+                return None
         else:
             return _refusal("drag", "drag requires from_element/to_element or from_coordinate/to_coordinate.", "missing_target")
-        args.update({"from_x": src[0], "from_y": src[1], "to_x": dst[0], "to_y": dst[1]})
         if button and button != "left":
             args["button"] = button
         if modifiers:
             args["modifier"] = list(modifiers)
-        return self._run_input("drag", "drag", args, delivery_mode, bring_to_front)
+        return self._run_input("drag", "drag", args, delivery_mode, bring_to_front, prepare)
 
     def scroll(self, *, direction: str, amount: int = 3, element: Optional[int] = None,
                x: Optional[int] = None, y: Optional[int] = None, modifiers: Optional[list[str]] = None,
@@ -416,11 +520,15 @@ class SshCuaBackend(ComputerUseBackend):
         if refusal:
             return refusal
         args.update({"direction": direction, "amount": int(amount)})
+        prepare = None
         if element is not None:
             token, err = self._element_token("scroll", element)
             if err:
                 return err
             args["element_token"] = token
+            if delivery_mode == "foreground":
+                index = int(element)
+                prepare = lambda: self._refresh_after_verify("scroll", args, index)  # noqa: E731
         elif x is not None or y is not None:
             if x is not None:
                 args["x"] = int(x)
@@ -428,11 +536,11 @@ class SshCuaBackend(ComputerUseBackend):
                 args["y"] = int(y)
         if modifiers:
             args["modifier"] = list(modifiers)
-        return self._run_input("scroll", "scroll", args, delivery_mode, bring_to_front)
+        return self._run_input("scroll", "scroll", args, delivery_mode, bring_to_front, prepare)
 
     def type_text(self, text: str, *, delivery_mode: Optional[str] = None,
                   bring_to_front: bool = False) -> ActionResult:
-        refusal, args = self._target_base("type", need_window=False)
+        refusal, args = self._target_base("type")
         if refusal:
             return refusal
         args["text"] = text
@@ -440,7 +548,7 @@ class SshCuaBackend(ComputerUseBackend):
         return self._run_input("type_text", "type", args, delivery_mode, bring_to_front)
 
     def key(self, keys: str, *, delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult:
-        refusal, args = self._target_base("key", need_window=False)
+        refusal, args = self._target_base("key")
         if refusal:
             return refusal
         parts = [p.strip() for p in str(keys).split("+") if p.strip()]
@@ -468,7 +576,12 @@ class SshCuaBackend(ComputerUseBackend):
 
     def list_apps(self) -> list[dict[str, Any]]:
         data = self.drv.call("list_apps", {})
-        apps = data.get("apps") if isinstance(data.get("apps"), list) else []
+        refusal = _structured_refusal(data)
+        if refusal is not None:
+            raise _DriverError(f"list_apps refused: {refusal[1]}")
+        apps = data.get("apps")
+        if not isinstance(apps, list):
+            raise _DriverError("list_apps returned no apps array")
         return [a for a in apps if isinstance(a, dict)]
 
     def list_windows(self) -> list[dict[str, Any]]:
@@ -491,7 +604,7 @@ class SshCuaBackend(ComputerUseBackend):
                 return result
         else:
             result = ActionResult(ok=True, action="focus_app", message=f"targeted {match.get('app_name')!r} without raising")
-        self._set_target(match)
+        self._set_target(match)  # also drops element indices from the previous capture
         return result
 
 

@@ -223,3 +223,105 @@ def test_list_windows_propagates_errors(backend):
     backend.drv.call = boom
     with pytest.raises(mod._DriverError):
         backend.list_windows()
+
+
+# -- target integrity (second review) -------------------------------------------------------
+
+def test_type_and_key_include_window_id(backend):
+    backend.capture(mode="ax", app="Alpha")
+    backend.type_text("hi")
+    assert backend.calls[-1][1]["window_id"] == 1 and backend.calls[-1][1]["pid"] == 10
+    backend.key("cmd+s")
+    assert backend.calls[-1][0] == "hotkey" and backend.calls[-1][1]["window_id"] == 1
+    backend.key("return")
+    assert backend.calls[-1][0] == "press_key" and backend.calls[-1][1]["window_id"] == 1
+
+
+def test_focus_app_invalidates_previous_capture_elements(backend):
+    backend.capture(mode="ax", app="Alpha")
+    assert backend.click(element=1).ok
+    res = backend.focus_app("Beta", raise_window=False)
+    assert res.ok
+    assert backend._elements == {}                      # old tokens/points never apply to the new target
+    assert backend.click(element=1).code == "stale_element"
+
+
+def test_capture_refusal_raises_and_does_not_install_target(backend):
+    backend.capture(mode="ax", app="Alpha")
+    backend.drv.call = lambda tool, payload=None, timeout=0: {"ok": False, "error": "denied"}
+    with pytest.raises(mod._DriverError):
+        backend.capture(mode="ax", pid=9, window_id=8)
+    assert backend._last_target is None and backend._elements == {}
+
+
+def test_capture_identity_mismatch_refused(backend):
+    def wrong_pid(tool, payload=None, timeout=0):
+        if tool == "list_windows":
+            return {"windows": WINDOWS}
+        return {**CAPTURE, "pid": 99, "window_id": 1}
+    backend.drv.call = wrong_pid
+    with pytest.raises(mod._DriverError):
+        backend.capture(mode="ax", pid=10, window_id=1)
+    assert backend._last_target is None
+
+
+def test_read_refusals_are_not_empty_successes(backend):
+    backend.drv.call = lambda tool, payload=None, timeout=0: {"ok": False, "error": "denied"}
+    with pytest.raises(mod._DriverError):
+        backend.list_windows()
+    with pytest.raises(mod._DriverError):
+        backend.list_apps()
+
+
+def test_foreground_element_click_revalidates_and_refuses_change(backend):
+    seen = []
+    real = backend.drv.call
+
+    def spy(tool, payload=None, timeout=0):
+        seen.append(tool)
+        return real(tool, payload, timeout=timeout)
+    backend.drv.call = spy
+    backend.capture(mode="ax", app="Alpha")
+    res = backend.click(element=1, delivery_mode="foreground")
+    assert res.ok and seen.count("get_window_state") == 2   # capture + revalidation read
+
+    reads = []
+
+    def changed(tool, payload=None, timeout=0):
+        if tool == "get_window_state":
+            reads.append(1)
+            if len(reads) == 1:
+                return CAPTURE
+            return {**CAPTURE, "elements": [CAPTURE["elements"][0], {**CAPTURE["elements"][1],
+                                             "label": "Save as...",
+                                             "screenshot_frame": {"x": 60, "y": 10, "w": 20, "h": 20}}]}
+        if tool == "list_windows":
+            return {"windows": WINDOWS}
+        return {"ok": True}
+    backend2 = mod.SshCuaBackend("mini", "cua-driver")
+    backend2.drv.call = changed
+    backend2.capture(mode="ax", app="Alpha")
+    res = backend2.click(element=1, delivery_mode="foreground")
+    assert not res.ok and res.code == "element_changed"
+
+
+def test_element_drag_revalidates_and_uses_fresh_pixels(backend):
+    backend.capture(mode="ax", app="Alpha")
+    calls = []
+    real = backend.drv.call
+
+    def spy(tool, payload=None, timeout=0):
+        backend.calls.append((tool, dict(payload or {})))
+        if tool == "get_window_state":
+            calls.append(payload)
+            fresh = {**CAPTURE, "elements": [CAPTURE["elements"][0], {**CAPTURE["elements"][1],
+                    "screenshot_frame": {"x": 100, "y": 50, "w": 20, "h": 20}}]}
+            return fresh
+        if tool == "list_windows":
+            return {"windows": WINDOWS}
+        return {"ok": True, "summary": "drag sent"}
+    backend.drv.call = spy
+    res = backend.drag(from_element=1, to_element=0)
+    assert res.ok
+    sent = [t for t in backend.calls if t[0] == "drag"][-1][1]
+    assert sent["from_x"] == 110 and sent["from_y"] == 60       # centre of the FRESH screenshot_frame
