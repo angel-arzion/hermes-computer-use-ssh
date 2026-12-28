@@ -1,5 +1,5 @@
 name: cua-ssh
-version: 0.1.0
+version: 0.1.1
 description: >-
   Drive a remote cua-driver over SSH from Hermes' built-in computer_use toolset (a
   computer_use backend provider for a gateway whose screen is another machine).
