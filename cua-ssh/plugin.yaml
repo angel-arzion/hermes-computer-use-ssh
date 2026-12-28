@@ -1,6 +1,0 @@
-name: cua-ssh
-description: >-
-  POC — cua-driver on a remote Mac reached over SSH stdio as a computer_use backend
-  (wrapper ~/bin/cua-mini; sets computer_use.backend: cua-ssh).
-version: 0.1.0
-author: angel

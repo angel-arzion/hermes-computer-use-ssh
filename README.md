@@ -1,54 +1,97 @@
-# hermes-computer-use-ssh (POC)
+# hermes-computer-use-ssh (`cua-ssh`)
 
-A minimal **computer_use provider plugin for Hermes Agent** that drives a *remote Mac* (`cua-driver` over SSH stdio) through Hermes' built-in `computer_use` toolset.
+A Hermes Agent **computer_use backend provider** that drives a **remote cua-driver over SSH**.
 
-Status: proof of concept, tested against Hermes Agent v1.1.2 (2026.9.24) with a macOS host reached over SSH from a Linux gateway.
+Hermes runs on a headless gateway (a Raspberry Pi, a server, a container host); the screen you want
+to control belongs to another machine (a Mac Mini, a workstation). The built-in `computer_use`
+toolset normally drives the local or sandboxed screen, and the remote-Desktop path needs Hermes
+Desktop installed on that machine. This provider instead points the same `computer_use` tool at a
+`cua-driver` running on the remote host: every call is one
+`ssh <host> '<driver_path> call <tool> <json>'` round trip, and the driver's JSON reply is mapped
+back to the normal `ComputerUseBackend` result shapes.
 
-## What it does
+You keep Hermes' own tool schema, approvals, capture/SOM handling and `capture_after`, and the Mac
+stays Desktop-free.
 
-Hermes' built-in `computer_use` toolset speaks MCP over stdio to `cua-driver`. This plugin registers a provider named `cua-ssh` that reuses the built-in `CuaDriverBackend` but points its driver command at a tiny wrapper script (`~/bin/cua-mini`) which runs `ssh -T <host> <cua-driver> "$@"`.
+## Requirements
 
-Result: the agent runs on this machine, the desktop actions run on the remote Mac.
+- Hermes Agent with the Python plugin SDK (`hermes_sdk`); this package declares `requires_hermes: ">=1.1.2"`.
+- `ssh` on the gateway host with key-based access to the remote machine (`BatchMode=yes`).
+- On the remote machine: `cua-driver` installed (tested with 0.76.3) and its Accessibility +
+  Screen Recording permissions granted; the machine awake and unlocked for input.
+- `plugins.isolation: in_process` in the profile config — computer-use drivers always load in process.
 
 ## Install
 
-1. Put the wrapper on the gateway:
+```sh
+hermes plugins install cua-ssh          # once listed in the catalog
+# or, from a checkout:
+cp -r hermes-computer-use-ssh ~/.hermes/plugins/cua-ssh
+```
 
-   ```sh
-   cp bin/cua-mini ~/bin/cua-mini && chmod +x ~/bin/cua-mini
-   # edit host alias + remote cua-driver path
-   ~/bin/cua-mini manifest | head -c 200   # should print the driver manifest JSON
-   ```
+`config.yaml`:
 
-2. Copy the provider into the profile's plugins dir:
+```yaml
+computer_use:
+  backend: cua-ssh
+plugins:
+  isolation: in_process
+```
 
-   ```sh
-   cp -r cua-ssh ~/.hermes/profiles/<profile>/plugins/cua-ssh
-   ```
+Settings (`plugins.entries.cua-ssh.settings`, or environment variables):
 
-3. Enable it in the profile config:
+| setting      | env                   | default        |
+|--------------|-----------------------|----------------|
+| `ssh_host`   | `HERMES_CUA_SSH_HOST` | `mini`         |
+| `driver_path`| `HERMES_CUA_SSH_DRIVER` | `cua-driver` |
+| `ssh_options`| `HERMES_CUA_SSH_OPTIONS` | (none)      |
 
-   ```yaml
-   toolsets:
-     - computer_use
-   computer_use:
-     backend: cua-ssh
-   ```
+```yaml
+plugins:
+  entries:
+    cua-ssh:
+      settings:
+        ssh_host: mini
+        driver_path: /Users/me/.cua-driver/packages/current/cua-driver
+```
 
-4. Set `HERMES_CUA_DRIVER_CMD=~/bin/cua-mini` in the agent's environment so Hermes does not try to
-   install/verify a *local* cua-driver. Check:
+Check: `hermes computer-use status` should show `Computer Use backend: cua-ssh ... available`.
+Then just talk to your agent ("use computer_use to capture the Obsidian window…") — the built-in
+`computer_use` tool is the interface; no extra tools are added.
 
-   ```sh
-   hermes -p <profile> computer-use status   # -> backend: cua-ssh ... available
-   ```
+## Actions
 
-## Known limitation
+All single actions: `capture` (som / vision / ax, an app name, pid+window_id, or `screen`),
+`click` / `double_click` / `right_click` / `middle_click`, `drag`, `scroll`, `type`, `key`,
+`set_value`, `list_apps`, `list_windows`, `focus_app`, `wait`.
 
-In Hermes v1.1.2, `tools/computer_use/schema.py` hides the `program` (notebook) and `run_steps`
-actions unless `computer_use.backend == "cua"` (the built-in local driver). With a custom backend
-you get the native tool with single actions only:
+Not offered: the notebook `program` action and `run_steps` sequences. Current Hermes gates those
+behind the built-in `cua` backend name; a PR to gate them on a provider capability flag instead is
+open upstream: https://github.com/NousResearch/hermes-agent/pull/178468. Once Hermes exposes the
+notebook to providers, this package can opt in.
 
-`capture`, `list_windows`, `list_apps`, `click`, `double_click`, `right_click`, `middle_click`,
-`drag`, `scroll`, `type`, `key`, `set_value`, `wait`, `focus_app`.
+## Known issues
 
-The notebook/`run_steps` boost needs Hermes to relax that gate for external providers.
+- Every action/capture spawns one `ssh` child process; no daemon or long-running connection is kept.
+  Each call adds one SSH round trip (~0.2–0.5 s on a LAN) on top of the driver call.
+- Element indices are per-capture: capture again after the screen changes. Coordinate actions use
+  window-local screenshot pixels (cua-driver's own `screenshot_frame` coordinates).
+- `drag` with elements needs elements whose captured frame has a usable screenshot frame; if cua-driver
+  does not report one, use `from_coordinate` / `to_coordinate`.
+- `mode='vision'` is best-effort per cua-driver's get_window_state contract (image + metadata).
+- The remote machine has to be awake and unlocked; lock screens show as empty trees.
+
+## Disclosure
+
+- Network: only `ssh` to the configured host (no third-party services, no telemetry).
+- Shell: executes `<driver_path> call <tool> <json>` on the remote host for each call, via `ssh`.
+- Data: reads screenshots and accessibility trees from the remote host and sends mouse/keyboard
+  input (including any text you type) to the remote desktop exactly as the built-in driver would on a
+  local machine. The screenshots travel over SSH to the Hermes host, where Hermes stores them in its
+  normal image cache for the session.
+- Credentials: none stored; SSH keys/certs are used only by the system `ssh` client.
+- State: nothing written locally besides Hermes' own capture/image cache.
+
+## Licence
+
+MIT

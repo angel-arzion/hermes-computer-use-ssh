@@ -1,0 +1,9 @@
+name: cua-ssh
+version: 0.1.0
+description: >-
+  Drive a remote cua-driver over SSH from Hermes' built-in computer_use toolset (a
+  computer_use backend provider for a gateway whose screen is another machine).
+author: angel-arzion
+requires_hermes: ">=1.1.2"
+python_dependencies: []
+optional_env: []
